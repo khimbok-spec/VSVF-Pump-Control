@@ -1,0 +1,167 @@
+import math
+from dataclasses import dataclass
+import matplotlib.pyplot as plt
+
+
+@dataclass
+class BranchSpec:
+    name: str
+    r_supply: float     # Supply riser/header resistance [kPa / (L/s)^2]
+    r_return: float     # Return riser/header resistance [kPa / (L/s)^2]
+    r_coil: float       # Coil + fixed branch resistance [kPa / (L/s)^2]
+    kv_valve: float     # Full-open valve flow coefficient equivalent [L/s / sqrt(kPa)]
+    valve_pos: float    # 0.05..1.0 (equal-percentage approximation)
+
+
+def equal_pct_resistance(kv_max: float, pos: float, authority_r: float = 50.0) -> float:
+    """Approximate 2-way equal-percentage valve resistance [kPa / (L/s)^2]."""
+    pos = max(0.02, min(1.0, pos))
+    eff_factor = authority_r ** (pos - 1.0)
+    kv_eff = kv_max * eff_factor
+    return 1.0 / (kv_eff ** 2)
+
+
+def solve_loop(
+    pump_speed: float,
+    branches: list[BranchSpec],
+    h_design_kpa: float = 220.0,
+    q_design_ls: float = 30.0,
+    r_pump_header_kpa_q2: float = 0.02,
+    iters: int = 80,
+):
+    """Fixed-point steady-state solver for 3 parallel branches."""
+    s = max(0.25, min(1.15, pump_speed))
+    k_curve = 0.25 * h_design_kpa / (q_design_ls ** 2)
+
+    q = [q_design_ls / len(branches) for _ in branches]
+    dp_header = h_design_kpa * (s ** 2)
+
+    for _ in range(iters):
+        q_total = sum(q)
+        dp_pump = (s ** 2) * h_design_kpa - k_curve * ((q_total / s) ** 2)
+        dp_header = max(0.0, dp_pump - r_pump_header_kpa_q2 * (q_total ** 2))
+
+        for i, b in enumerate(branches):
+            r_valve = equal_pct_resistance(b.kv_valve, b.valve_pos)
+            r_total = b.r_supply + b.r_return + b.r_coil + r_valve
+            q[i] = math.sqrt(dp_header / max(r_total, 1e-6))
+
+    q_total = sum(q)
+    dp_pump = (s ** 2) * h_design_kpa - k_curve * ((q_total / s) ** 2)
+    dp_header = max(0.0, dp_pump - r_pump_header_kpa_q2 * (q_total ** 2))
+
+    details = []
+    for b, qi in zip(branches, q):
+        r_valve = equal_pct_resistance(b.kv_valve, b.valve_pos)
+        dp_coil = b.r_coil * (qi ** 2)
+        dp_valve = r_valve * (qi ** 2)
+        details.append({
+            "name": b.name,
+            "q_ls": qi,
+            "dp_coil_plus_valve_kpa": dp_coil + dp_valve,
+            "authority": dp_valve / max(dp_coil + dp_valve, 1e-6),
+        })
+
+    return {
+        "speed": s,
+        "q_total_ls": q_total,
+        "dp_header_kpa": dp_header,
+        "power_pu": s ** 3,   # Affinity-law cubic power proxy
+        "branches": details,
+    }
+
+
+def control_loop(
+    mode: str,
+    setpoint_kpa: float,
+    valve_positions: tuple[float, float, float],
+    kp: float = 0.004,
+    steps: int = 80,
+):
+    """Proportional speed controller for 'header' or 'furthest_coil' dP."""
+    specs = [
+        BranchSpec("AHU-1 (Near)",     0.05, 0.05, 0.40, kv_valve=1.5, valve_pos=valve_positions[0]),
+        BranchSpec("AHU-2 (Mid)",      0.18, 0.18, 0.40, kv_valve=1.5, valve_pos=valve_positions[1]),
+        BranchSpec("AHU-3 (Furthest)", 0.35, 0.35, 0.40, kv_valve=1.5, valve_pos=valve_positions[2]),
+    ]
+    speed = 0.85
+    res = None
+    for _ in range(steps):
+        res = solve_loop(speed, specs)
+        if mode == "header":
+            measured = res["dp_header_kpa"]
+        elif mode == "furthest_coil":
+            measured = res["branches"][-1]["dp_coil_plus_valve_kpa"]
+        else:
+            raise ValueError("mode must be 'header' or 'furthest_coil'")
+
+        error = setpoint_kpa - measured
+        speed = max(0.30, min(1.05, speed + kp * error))
+    return res
+
+
+def sweep_part_load(
+    loads_pct: list[int],
+    hdr_sp_kpa: float = 160.0,
+    far_sp_kpa: float = 45.0,
+):
+    """Sweep uniform valve openings from 100% down to 30% and compare pump power."""
+    hdr_power, far_power, savings_pct = [], [], []
+    hdr_speed, far_speed = [], []
+
+    print(
+        f"{'Load %':>6} | {'Hdr Spd':>7} {'Hdr P(pu)':>9} | "
+        f"{'Far Spd':>7} {'Far P(pu)':>9} | {'Savings %':>9}"
+    )
+    print("-" * 62)
+
+    for pct in loads_pct:
+        pos = pct / 100.0
+        valves = (pos, pos, pos)
+
+        hdr = control_loop("header", setpoint_kpa=hdr_sp_kpa, valve_positions=valves)
+        far = control_loop("furthest_coil", setpoint_kpa=far_sp_kpa, valve_positions=valves)
+
+        p_hdr = hdr["power_pu"]
+        p_far = far["power_pu"]
+        sav = 100.0 * (p_hdr - p_far) / max(p_hdr, 1e-6)
+
+        hdr_power.append(p_hdr)
+        far_power.append(p_far)
+        savings_pct.append(sav)
+        hdr_speed.append(hdr["speed"] * 100.0)
+        far_speed.append(far["speed"] * 100.0)
+
+        print(
+            f"{pct:>5}% | {hdr['speed']:>7.2f} {p_hdr:>9.3f} | "
+            f"{far['speed']:>7.2f} {p_far:>9.3f} | {sav:>8.1f}%"
+        )
+
+    return hdr_power, far_power, savings_pct, hdr_speed, far_speed
+
+
+if __name__ == "__main__":
+    loads = list(range(100, 29, -10))  # 100%, 90%, ..., 30%
+    p_hdr, p_far, sav_pct, spd_hdr, spd_far = sweep_part_load(loads)
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.5))
+
+    # Left: Pump power (per-unit) vs. part-load valve opening
+    ax1.plot(loads, p_hdr, "o-", label="Header ΔP Control (160 kPa)")
+    ax1.plot(loads, p_far, "s-", label="Furthest-Coil ΔP Control (45 kPa)")
+    ax1.set_title("Normalized Pump Power vs. Valve Opening")
+    ax1.set_xlabel("Uniform Valve Opening (%)")
+    ax1.set_ylabel("Pump Power (pu, design = 1.0)")
+    ax1.invert_xaxis()
+    ax1.grid(True, alpha=0.3)
+    ax1.legend()
+
+    # Right: Relative % power savings
+    ax2.bar([str(x) + "%" for x in loads], sav_pct, alpha=0.8)
+    ax2.set_title("Pump Power Savings: Furthest-Coil vs. Header ΔP")
+    ax2.set_xlabel("Uniform Valve Opening (%)")
+    ax2.set_ylabel("Power Savings (%)")
+    ax2.grid(True, axis="y", alpha=0.3)
+
+    plt.tight_layout()
+    plt.show()
